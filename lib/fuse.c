@@ -3005,6 +3005,34 @@ static void fuse_lib_mkdir(fuse_req_t req, fuse_ino_t parent, const char *name,
 	reply_entry(req, &e, err);
 }
 
+/*
+ * The last release of a node can run between is_open() and hide_node(), and
+ * then leaves the hidden file alone, as the node was not hidden yet. Check
+ * again, with the node hidden and write-locked, and unlink it if unused.
+ */
+static int unlink_hidden_unused(struct fuse *f, fuse_ino_t dir,
+				struct node *wnode)
+{
+	char *unlinkpath;
+	int err = 0;
+	int res;
+
+	if (is_open(f, dir, wnode->name))
+		return 0;
+
+	/* get the hidden file path, to unlink it */
+	pthread_mutex_lock(&f->lock);
+	res = try_get_path(f, wnode->nodeid, NULL, &unlinkpath, NULL, false);
+	pthread_mutex_unlock(&f->lock);
+	if (res == 0) {
+		err = fuse_fs_unlink(f->fs, unlinkpath);
+		if (!err)
+			remove_node(f, dir, wnode->name);
+		free(unlinkpath);
+	}
+	return err;
+}
+
 static void fuse_lib_unlink(fuse_req_t req, fuse_ino_t parent,
 			    const char *name)
 {
@@ -3020,20 +3048,8 @@ static void fuse_lib_unlink(fuse_req_t req, fuse_ino_t parent,
 		fuse_prepare_interrupt(f, req, &d);
 		if (!f->conf.hard_remove && is_open(f, parent, name)) {
 			err = hide_node(f, path, parent, name);
-			if (!err) {
-				/* we have hidden the node so now check again under a lock in case it is not used any more */
-				if (!is_open(f, parent, wnode->name)) {
-					char *unlinkpath;
-
-					/* get the hidden file path, to unlink it */
-					if (try_get_path(f, wnode->nodeid, NULL, &unlinkpath, NULL, false) == 0) {
-						err = fuse_fs_unlink(f->fs, unlinkpath);
-						if (!err)
-							remove_node(f, parent, wnode->name);
-						free(unlinkpath);
-					}
-				}
-			}
+			if (!err)
+				err = unlink_hidden_unused(f, parent, wnode);
 		} else {
 			err = fuse_fs_unlink(f->fs, path);
 			if (!err)
@@ -3103,11 +3119,14 @@ static void fuse_lib_rename(fuse_req_t req, fuse_ino_t olddir,
 			&oldpath, &newpath, &wnode1, &wnode2);
 	if (!err) {
 		struct fuse_intr_data d;
+		int hidden = 0;
 		err = 0;
 		fuse_prepare_interrupt(f, req, &d);
 		if (!f->conf.hard_remove && !(flags & RENAME_EXCHANGE) &&
-		    is_open(f, newdir, newname))
+		    is_open(f, newdir, newname)) {
 			err = hide_node(f, newpath, newdir, newname);
+			hidden = !err;
+		}
 		if (!err) {
 			err = fuse_fs_rename(f->fs, oldpath, newpath, flags);
 			if (!err) {
@@ -3120,6 +3139,9 @@ static void fuse_lib_rename(fuse_req_t req, fuse_ino_t olddir,
 				}
 			}
 		}
+		/* only once replaced: after a failed rename it is still the target */
+		if (!err && hidden && wnode2)
+			unlink_hidden_unused(f, newdir, wnode2);
 		fuse_finish_interrupt(f, req, &d);
 		free_path2(f, olddir, newdir, wnode1, wnode2, oldpath, newpath);
 	}
